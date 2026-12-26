@@ -86,7 +86,7 @@
         <li><strong>mindgrab</strong> — deep-learning brain extraction (skull-strip): the
           <a href="https://github.com/neuroneural/brainchop" target="_blank" rel="noopener">brainchop</a>
           MeshNet model masks out everything but the brain, running in your browser via
-          <a href="https://www.npmjs.com/package/@brainchop/mindgrab" target="_blank" rel="noopener">@brainchop/mindgrab</a>
+          <a href="https://www.npmjs.com/package/@brainchop/core" target="_blank" rel="noopener">@brainchop/core</a>
           — on <strong>WebGPU</strong> where available, otherwise <strong>WebGL2</strong></li>
       </ul>
       <p>Visualization uses <a href="https://niivue.com/" target="_blank" rel="noopener">NiiVue</a>;
@@ -94,11 +94,11 @@
       </p>
       <p><small>Defacing uses the BSD-2 build of
         <a href="https://github.com/rordenlab/niimath" target="_blank" rel="noopener">niimath</a>
-        compiled to WebAssembly and bundled with this app, so it is licensed <strong>BSD-2-Clause</strong> ·
+        compiled to WebAssembly and bundled with this app, so this app is licensed <strong>BSD-2-Clause</strong> (niimath also bundles Apache-2.0 N4 code, unused here) ·
         thread-deterministic registration, fails closed on out-of-memory. Brain extraction uses
-        <a href="https://www.npmjs.com/package/@brainchop/mindgrab" target="_blank" rel="noopener">@brainchop/mindgrab</a>
-        (<strong>MIT</strong>). Requires a browser with WebGPU (recent desktop Chrome, Edge, or
-        Safari).</small></p>
+        <a href="https://www.npmjs.com/package/@brainchop/core" target="_blank" rel="noopener">@brainchop/core</a>
+        (<strong>MIT</strong>). Requires a recent desktop browser with WebGPU or WebGL2.
+        <a href="licenses.md" target="_blank" rel="noopener">Third-party licenses</a>.</small></p>
       <button autofocus id="closeAboutBtn" value="default">Close</button>
     </form>
   </dialog>
@@ -107,8 +107,9 @@
     <form method="dialog">
       <h3>MindGrab can't run here</h3>
       <p>The <strong>mindgrab</strong> brain-extraction method runs a neural network in the browser. It uses
-        <strong>WebGPU</strong> where that is available, falls back to <strong>WebGL2</strong>, and none of
-        them can start on this browser.</p>
+        <strong>WebGPU</strong> where that is available, then <strong>WebGL2</strong>. Its threaded CPU
+        fallback also needs a cross-origin-isolated page (COOP/COEP headers). None of those backends can
+        start on this browser or page.</p>
       <p>Use an <strong>allineate</strong> method instead — they run in WebAssembly and need no GPU.</p>
       <button autofocus value="default">Close</button>
     </form>

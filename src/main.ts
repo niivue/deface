@@ -9,17 +9,16 @@
  *     exhaustive Hellinger fit.
  *   - `-reface` (T1 only): REPLACE the face/scalp with a synthetic surface
  *     back-projected from a template-space shell.
- *   - mindgrab: deep-learning brain extraction on the GPU (needs shader-f16).
+ *   - mindgrab: deep-learning brain extraction on WebGPU, else WebGL2.
  * All niimath I/O is uncompressed (`-gz 0`) for speed — NiiVue re-gzips on Save.
  */
 
 import NiiVueGPU, {
-  type ImageFromUrlOptions,
   MULTIPLANAR_TYPE,
   SHOW_RENDER,
   SLICE_TYPE,
 } from '@niivue/niivue'
-import { runDcm2niix, traverseDataTransferItems } from './dcm2niix/index'
+import { runDcm2niix, traverseDataTransferItems } from '@niivue/dcm2niix'
 import { Niimath } from '@niivue/niimath'
 
 const T1_URL = `${import.meta.env.BASE_URL}t1_crop.nii.gz`
@@ -85,10 +84,8 @@ const webgpuDialog = $<HTMLDialogElement>('webgpuDialog')
 // try, or a browser that can get neither backend gets an unhandled top-level
 // rejection instead of a legible message.
 //
-// The default '@niivue/niivue' entry is NVControl, which serves BOTH backends and
-// picks WebGL2 itself when navigator.gpu is absent. The './webgl2' subpath is a
-// smaller WebGL2-only build, but it does not export MULTIPLANAR_TYPE, SHOW_RENDER
-// or SLICE_TYPE, so switching to it is not the drop-in it looks like.
+// Use the default entry: it falls back to WebGL2 both when navigator.gpu is absent
+// and when WebGPU attach fails; the ./webgpu and ./webgl2 subpaths cannot.
 const nv = new NiiVueGPU({ isDragDropEnabled: false, backgroundColor: [0, 0, 0, 1] })
 type ExtCtx = ReturnType<typeof nv.createExtensionContext>
 let ctx: ExtCtx | null = null
@@ -128,14 +125,11 @@ let niimathReady: Promise<void> | null = null
 niimath.setOutputDataType('input') // preserve source datatype on save (smaller output)
 
 // --- mindgrab (deep-learning brain extraction) ---
-// @brainchop/mindgrab owns the whole chain — conform, the MeshNet layers, the
+// @brainchop/core owns the whole chain — conform, the MeshNet layers, the
 // largest-connected-component cleanup, the mm border, and the reslice back onto
-// the input grid — inside a wasm module, so this app holds no model, no device
-// and no state for it. The module's own .js/.wasm are staged into
-// public/brainchop/ by scripts/copy-brainchop.mjs and located through
-// `assetPath`; the package's loader computes that URL at run time, which is
-// exactly why Vite cannot emit them for us.
-const BRAINCHOP_ASSETS = `${import.meta.env.BASE_URL}brainchop/`
+// the input grid. The /mindgrab subpath keeps the other models out of dist. Its
+// worker persists between calls, so cleanup() must dispose it.
+let disposeMindgrab: (() => void) | null = null
 
 // Skull-strip `src` and return it with everything outside the brain floored.
 //
@@ -150,25 +144,33 @@ async function brainExtract(src: File, borderMm: number): Promise<{ file: File; 
   // eligibility first. Re-enabled only when the result loads (asSource=false).
   hasDefaced = false
   updateButtons()
-  const { segment } = await import('@brainchop/mindgrab')
-  const { image, backend } = await segment(await src.arrayBuffer(), {
+  const { segment, disposeWorker } = await import('@brainchop/core/mindgrab')
+  disposeMindgrab = disposeWorker
+  const gzipped = new Uint8Array(await src.slice(0, 1).arrayBuffer())[0] === 0x1f
+  const input = await new Response(
+    gzipped ? src.stream().pipeThrough(new DecompressionStream('gzip')) : src,
+  ).arrayBuffer()
+  // When qform_code > sform_code, @brainchop/core 1.2.3 conforms with the qform but
+  // reslices the mask with the sform, masking the wrong voxels if they differ. Hide
+  // the sform so both use the qform, then restore its code on the output.
+  const header = new DataView(input)
+  const littleEndian = header.getInt32(0, true) === 348
+  const sformCode = header.getInt16(254, littleEndian)
+  if (header.getInt16(252, littleEndian) > sformCode) header.setInt16(254, 0, littleEndian)
+  const { image, backend } = await segment(input, {
     model: 'mindgrab',
     // Grow the brain mask by N mm before it is applied, instead of a tight
     // strip. The face, far from the brain, goes either way.
     ...(borderMm > 0 ? { borderMm } : {}),
     worker: true,
-    assetPath: BRAINCHOP_ASSETS,
-    // Five minutes, because the package's default here would be FIFTEEN. With no
-    // `backend` named it budgets for the slowest one the call could reach --
-    // the threaded CPU module -- which on GitHub Pages is unreachable anyway,
-    // there being no COOP/COEP. It matters most for WebGL2: that module is
-    // synchronous, so run.ts cannot arm a timer inside the worker at all, and
-    // this outer bound is the only one. Until it fires the whole UI is disabled
-    // with no cancel, so 15 minutes of a frozen page is the wrong end to err on.
-    // Generous even so: WebGL2 is 3.8 s on an M4 Pro, and this allows for a
-    // software rasterizer two orders of magnitude slower.
-    timeoutMs: 300_000,
+    // The package allows 15 min for `auto` in a worker. The UI has no cancel and WebGL2
+    // is synchronous, so this outer bound is the only one.
+    timeoutMs: 120_000,
   })
+  // The package always writes little-endian output, and copies aux_file (24 bytes of
+  // free text, possibly identifying) from the source.
+  new DataView(image).setInt16(254, sformCode, true)
+  new Uint8Array(image, 228, 24).fill(0)
   return { file: new File([image], 'defaced.nii'), backend }
 }
 
@@ -329,13 +331,13 @@ async function loadFromFile(file: File, asSource = true): Promise<void> {
   if (isCleanedUp) return
   // Fail closed: a source (asSource=true) is un-defaced, so clear Save eligibility
   // BEFORE the awaitable display — a load rejection after a prior deface must not
-  // leave Save enabled over the un-defaced image (same pattern as makeBrainMask).
+  // leave Save enabled over the un-defaced image.
   if (asSource) {
     hasDefaced = false
     updateButtons()
   }
   try {
-    await nv.loadVolumes([{ url: file, name: file.name } as ImageFromUrlOptions])
+    await nv.loadVolumes([{ url: file, name: file.name }])
   } catch (err) {
     // A failed source load can leave the canvas blank/partial. Drop sourceFile so Apply
     // can't target a stale source that no longer matches the display (display/sourceFile
@@ -384,7 +386,7 @@ async function runDeface(): Promise<void> {
         .reface(rf.tmpl, useScalp ? rf.scalp : rf.face, rf.weight)
         .run('refaced.nii')
       if (isCleanedUp) return
-      await loadFromFile(new File([blob], 'refaced.nii'), false) // display; source stays pristine
+      await loadFromFile(blob, false) // display; source stays pristine
       setStatus(`Refaced with ${label} (${Math.round(performance.now() - t0)} ms)`)
     } catch (err) {
       // A failed/OOM run can leave the worker's WASM heap + MEMFS corrupt; recreate it
@@ -410,8 +412,6 @@ async function runDeface(): Promise<void> {
     const borderMm = method.endsWith('8') ? 8 : 0
     const useRobustfov = method.includes('robust')
     spin(true)
-    // Fetching and instantiating the wasm module is the heaviest setup; show busy
-    // feedback before it (the UI is already disabled by enqueue()).
     setStatus('Loading mindgrab model…')
     const t0 = performance.now()
     try {
@@ -423,20 +423,11 @@ async function runDeface(): Promise<void> {
         if (isCleanedUp) return
         // gz(0): niimath reads/writes uncompressed .nii (no per-run gzip/gunzip)
         // — faster round trips. The blob stays in memory (NiiVue re-gzips on Save).
-        src = new File(
-          [await niimath.image(sourceFile).gz(0).robustfov().run('robustfov.nii')],
-          'robustfov.nii',
-        )
+        src = await niimath.image(sourceFile).gz(0).robustfov().run('robustfov.nii')
         if (isCleanedUp) return
       }
-      // No reslice and no mask multiply here any more: the module conforms
-      // internally, grows the border on the conformed grid and reslices the
-      // result back onto THIS image's own grid, so the output is already at the
-      // input resolution. It floors non-brain voxels to the image minimum rather
-      // than to zero — identical for any volume whose minimum is 0, and measured
-      // as a strict subset of the old mask-multiply on the bundled subject
-      // (18,391 of 19.2M voxels removed that the old path kept, none the other
-      // way), which is the safe direction for a defacer.
+      // The output is already on this image's own grid; non-brain voxels are floored to
+      // the image minimum, not to zero.
       const { file, backend } = await brainExtract(src, borderMm)
       if (isCleanedUp) return
       await loadFromFile(file, false)
@@ -453,12 +444,12 @@ async function runDeface(): Promise<void> {
       // bundle.
       if ((err as { code?: string })?.code === 'no-webgpu') {
         webgpuDialog.showModal()
-        setStatus('mindgrab found no usable GPU here — try an allineate method.')
+        setStatus(`mindgrab found no usable backend: ${(err as Error).message}`)
         return
       }
       // A failed run can corrupt the niimath heap; recreate it before the next
-      // Apply. The wasm module needs no reset — it is created and terminated per
-      // call inside the package's worker. Rethrow so enqueue() reports "Failed: …".
+      // Apply. @brainchop/core manages its own worker.
+      // Rethrow so enqueue() reports "Failed: …".
       resetNiimathWorker()
       throw err
     } finally {
@@ -495,8 +486,7 @@ async function runDeface(): Promise<void> {
     const defaced = chain.deface(refFiles.mni, refFiles.mask, opts)
     const blob = await defaced.run('defaced.nii')
     if (isCleanedUp) return
-    const out = new File([blob], 'defaced.nii')
-    await loadFromFile(out, false) // display result; keep sourceFile pristine
+    await loadFromFile(blob, false) // display result; keep sourceFile pristine
     const ms = Math.round(performance.now() - t0)
     setStatus(`Defaced with ${label} (${ms} ms)`)
   } catch (err) {
@@ -660,12 +650,9 @@ async function cleanup(): Promise<void> {
   } catch {
     // worker may already be gone
   }
-  // Nothing to release for mindgrab: @brainchop/mindgrab creates its Worker per
-  // call and terminates it in a finally, which takes the module's heap, its GPU
-  // device and any thread pool with it. An in-flight run outlives this teardown
-  // by at most one segmentation and holds nothing afterwards.
+  disposeMindgrab?.()
   try {
-    ctx?.dispose() // null if WebGPU was unavailable (attachNiiVue never ran)
+    ctx?.dispose() // null if no renderer backend was available (attachNiiVue never ran)
   } catch {
     // best-effort — must not skip nv.destroy() below
   }

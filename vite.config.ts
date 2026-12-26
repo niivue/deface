@@ -1,3 +1,4 @@
+import { appendFileSync, readFileSync } from 'node:fs'
 import { defineConfig } from 'vite'
 
 // Served as a GitHub Project Page at https://<org>.github.io/deface/, so assets
@@ -7,7 +8,7 @@ export default defineConfig({
   server: {
     open: '/index.html',
     port: 8091,
-    // Cross-origin isolation, which is what @brainchop/mindgrab's threaded CPU
+    // Cross-origin isolation, which is what @brainchop/core's threaded CPU
     // module needs to instantiate at all -- it imports SharedArrayBuffer-backed
     // memory. DEV ONLY, and deliberately so: GitHub Pages cannot set response
     // headers, so the deployed site has no CPU fallback and `auto` stops at
@@ -27,18 +28,29 @@ export default defineConfig({
     // CPU fallback the deployed site does not have.
     headers: {},
   },
+  plugins: [{
+    // build.license collects LICENSE files only, not these separate notices.
+    name: 'append-notices',
+    apply: 'build',
+    writeBundle() {
+      for (const f of ['@niivue/dcm2niix/NOTICES', '@brainchop/core/THIRD_PARTY_NOTICES.md'])
+        appendFileSync('dist/licenses.md', readFileSync(`node_modules/${f}`))
+    },
+  }],
   worker: {
     format: 'es',
   },
   build: {
     target: 'esnext',
+    // Notices the bundled dependencies require; linked from the About dialog.
+    license: { fileName: 'licenses.md' },
   },
-  // Vite's dev dep-prebundler (esbuild) trips on the `new Worker(new URL(...))`
+  // Vite's dev dep-prebundler trips on the `new Worker(new URL(...))`
   // WASM worker in these packages — it can't resolve the worker module under
   // .vite/deps. Exclude them so the worker stays a standalone module whose runtime
-  // URL resolves. (Production `vite build` uses Rollup and handles it either way;
-  // this is dev-mode only.) Both @niivue/dcm2niix and @niivue/niimath ship such a worker.
+  // URL resolves. (Production `vite build` handles it either way;
+  // this is dev-mode only.) All three packages ship such a worker.
   optimizeDeps: {
-    exclude: ['@niivue/dcm2niix', '@niivue/niimath'],
+    exclude: ['@brainchop/core', '@niivue/dcm2niix', '@niivue/niimath'],
   },
 })

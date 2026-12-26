@@ -11,6 +11,8 @@
 //         SMOKE_FULL=1 npm run test:e2e            (also the slow Hellinger path)
 import { chromium } from 'playwright'
 import { spawn } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { gunzipSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
 
@@ -124,7 +126,7 @@ try {
   console.log('✓ App initialized (NiiVue attached, default image + refs loaded), Save correctly disabled pre-deface')
 
   // This preview must NOT be cross-origin isolated, because GitHub Pages cannot be:
-  // it sets no response headers, so @brainchop/mindgrab's threaded CPU module is off
+  // it sets no response headers, so @brainchop/core's threaded CPU module is off
   // the table there and `auto` stops at WebGL2. vite preview falls back to
   // server.headers, which DID make this page isolated once — a rehearsal quietly
   // offering a fallback the deployed site lacks. preview.headers: {} in
@@ -172,17 +174,18 @@ try {
   await page.screenshot({ path: join(here, 'smoke-reface.png') })
   console.log('✓ reface ran and displayed')
 
-  // 4b. mindgrab, via @brainchop/mindgrab. THREE outcomes are acceptable here and
-  // exactly three, because what this browser can offer is not knowable in advance:
-  // headless SwiftShader has no shader-f16, so WebGPU is out, and whether its WebGL2
-  // is usable is the software rasterizer's business. So accept a completed run, the
-  // capability dialog, or a status carrying the package's own refusal — and fail on
-  // anything else, including silence. An arbitrary "Failed: …" is NOT accepted: the
-  // point of this check is that the app never quietly does nothing, and a failure it
-  // cannot name is exactly the case that would slip through.
-  //
-  // The page is NOT cross-origin isolated (vite preview sends no COOP/COEP, matching
-  // GitHub Pages), so the threaded CPU module is off the table by design.
+  // 4b. mindgrab, via @brainchop/core: either it runs, or the capability dialog explains
+  // why not (what this browser offers is not knowable in advance). The source is reloaded
+  // with a qform that outranks and disagrees with its sform, plus aux_file text: the
+  // package would misplace the mask and copy the text into the download.
+  const t1 = gunzipSync(readFileSync(join(root, 'public/t1_crop.nii.gz')))
+  t1.write('SUBJECT_ID', 228)
+  t1.writeInt16LE(1, 254)
+  t1.writeFloatLE(t1.readFloatLE(272) + 30, 272)
+  await page.route('**/t1_crop.nii.gz', (r) => r.fulfill({ body: t1 }))
+  await page.dispatchEvent('#imageSelect', 'change')
+  await waitStatus(page, 'Loaded t1_crop', 30000).catch(() => fail('t1_crop did not reload', page))
+  await page.waitForSelector('#applyBtn:not([disabled])')
   await page.selectOption('#methodSelect', 'mindgrab')
   await page.click('#applyBtn')
   const outcome = await page
@@ -191,10 +194,7 @@ try {
         if (document.getElementById('webgpuDialog')?.open === true) return { kind: 'dialog' }
         const status = document.getElementById('statusMsg')?.textContent || ''
         if (status.includes('Brain-extracted with mindgrab')) return { kind: 'ran', status }
-        // BrainchopError messages name the backend that refused and why.
-        if (status.startsWith('Failed:') &&
-            /webgpu|webgl2|cpu backend|cross-origin|adapter|shader-f16|mindgrab/i.test(status))
-          return { kind: 'refused', status }
+        if (status.startsWith('Failed:')) return { kind: 'failed', status }
         return false
       },
       undefined,
@@ -202,18 +202,26 @@ try {
     )
     .then((h) => h.jsonValue())
     .catch(() => null)
-  if (!outcome)
-    await fail('mindgrab neither completed, nor showed the dialog, nor named a refusal', page)
+  if (!outcome || outcome.kind === 'failed')
+    await fail(`mindgrab neither completed nor showed the dialog (${outcome?.status})`, page)
   if (outcome.kind === 'ran') {
     // The status carries the backend that actually ran, so this line is evidence
     // of WHICH path was exercised rather than merely that one was.
     await page.screenshot({ path: join(here, 'smoke-mindgrab.png') })
     console.log(`✓ mindgrab ran and displayed — ${outcome.status}`)
-  } else if (outcome.kind === 'dialog') {
+    const [stripped] = await Promise.all([page.waitForEvent('download'), page.click('#saveBtn')])
+    const nii = gunzipSync(readFileSync(await stripped.path()))
+    if (nii.subarray(228, 252).some(Boolean)) await fail('mindgrab output kept aux_file', page)
+    const [nx, ny] = [nii.readInt16LE(42), nii.readInt16LE(44)]
+    const voxels = nii.subarray(nii.readFloatLE(108)) // uint8
+    let n = 0, sumY = 0
+    voxels.forEach((v, i) => { if (v) { n++; sumY += Math.floor(i / nx) % ny } })
+    // 108.9 with agreeing transforms, 137.9 when the mask is misplaced.
+    if (Math.abs(sumY / n - 108.9) > 2) await fail(`mindgrab mask misplaced (mean y ${sumY / n})`, page)
+    console.log('✓ mindgrab output: mask aligned, aux_file cleared')
+  } else {
     console.log('✓ mindgrab gated on a browser with no usable backend (dialog shown)')
     await page.click('#webgpuDialog button') // dismiss so it doesn't mask later checks
-  } else {
-    console.log(`✓ mindgrab refused legibly — ${outcome.status}`)
   }
   // The border/robustfov variants differ only by one CLI flag into the same module and
   // an upstream `-robustfov` crop. One mindgrab outcome covers the app wiring.
